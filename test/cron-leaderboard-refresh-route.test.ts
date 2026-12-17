@@ -13,7 +13,7 @@ vi.mock("@/lib/cron-batch", () => ({ claimCronBatch: mocks.claim }));
 vi.mock("@/lib/leaderboard", () => ({
   LEADERBOARD_PERIODS: ["all", "month", "week"],
   savedLeaderboard: mocks.saved,
-  refreshLeaderboardCache: mocks.refresh,
+  refreshLeaderboardBatch: mocks.refresh,
   isFresh: (board: { period: string }) => mocks.fresh.has(board.period),
 }));
 
@@ -34,7 +34,7 @@ describe("GET /api/cron/leaderboard-refresh", () => {
     mocks.fresh = new Set();
     mocks.claim.mockResolvedValue({ cursor: null, finish: mocks.finish });
     mocks.saved.mockImplementation(async (period: string) => ({ period }));
-    mocks.refresh.mockResolvedValue({});
+    mocks.refresh.mockResolvedValue(true);
   });
 
   it("rejects calls without the cron secret", async () => {
@@ -50,7 +50,7 @@ describe("GET /api/cron/leaderboard-refresh", () => {
     mocks.fresh = new Set(["all"]);
     const res = await call();
     expect(mocks.refresh).toHaveBeenCalledTimes(1);
-    expect(mocks.refresh).toHaveBeenCalledWith({ period: "month" });
+    expect(mocks.refresh).toHaveBeenCalledWith("month");
     expect(await res.json()).toEqual({ refreshed: "month", hasMore: true });
     expect(mocks.finish).toHaveBeenCalledWith(null);
   });
@@ -61,8 +61,26 @@ describe("GET /api/cron/leaderboard-refresh", () => {
       period === "week" ? null : { period }
     );
     const res = await call();
-    expect(mocks.refresh).toHaveBeenCalledWith({ period: "week" });
+    expect(mocks.refresh).toHaveBeenCalledWith("week");
     expect(await res.json()).toEqual({ refreshed: "week", hasMore: false });
+  });
+
+  it("keeps the stale period in the cursor until its final batch publishes", async () => {
+    mocks.claim.mockResolvedValue({ cursor: "week", finish: mocks.finish });
+    mocks.refresh.mockResolvedValueOnce(false);
+    expect(await (await call()).json()).toEqual({
+      refreshed: null,
+      hasMore: true,
+    });
+    expect(mocks.refresh).toHaveBeenNthCalledWith(1, "week");
+    expect(mocks.finish).toHaveBeenNthCalledWith(1, "week");
+
+    expect(await (await call()).json()).toEqual({
+      refreshed: "week",
+      hasMore: true,
+    });
+    expect(mocks.refresh).toHaveBeenNthCalledWith(2, "week");
+    expect(mocks.finish).toHaveBeenNthCalledWith(2, null);
   });
 
   it("does nothing when every board is fresh", async () => {

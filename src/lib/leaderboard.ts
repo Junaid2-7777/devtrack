@@ -10,6 +10,7 @@ import {
   cacheSet,
   cacheDelete,
   invalidateLeaderboardCache,
+  getRedisClient,
 } from "@/lib/metrics-cache";
 import {
   pruneExpiredLeaderboardCache,
@@ -369,7 +370,8 @@ async function fetchGitHubJson<T>(
   path: string,
   token: string | undefined = process.env.GITHUB_TOKEN,
   /** Told the HTTP status of a failed request, or nothing if none arrived. */
-  onFailure?: (status?: number) => void
+  onFailure?: (status?: number) => void,
+  signal?: AbortSignal
 ): Promise<T | null> {
   const headers: Record<string, string> = {
     Accept: "application/vnd.github+json",
@@ -380,6 +382,7 @@ async function fetchGitHubJson<T>(
     const res = await githubRequest(`${GITHUB_API}${path}`, {
       headers,
       next: { revalidate: 3600 },
+      signal,
     });
     if (!res.ok) {
       console.error("[Leaderboard] GitHub request failed:", path, res.status);
@@ -566,7 +569,8 @@ export function profileReadmeCommits(
 async function githubGraphQLData<T>(
   query: string,
   variables: Record<string, unknown>,
-  token: string
+  token: string,
+  signal?: AbortSignal
 ): Promise<T | null> {
   try {
     const res = await githubRequest("https://api.github.com/graphql", {
@@ -576,6 +580,7 @@ async function githubGraphQLData<T>(
         "Content-Type": "application/json",
       },
       body: JSON.stringify({ query, variables }),
+      signal,
     });
     if (!res.ok) {
       console.error("[Leaderboard] GitHub GraphQL failed:", res.status);
@@ -597,7 +602,8 @@ async function githubGraphQLData<T>(
 async function fetchUserStats(
   username: string,
   token: string,
-  periodStart?: string
+  periodStart?: string,
+  signal?: AbortSignal
 ): Promise<UserStats | null> {
   const yearAgo = new Date(Date.now() - 365 * 86400000).toISOString();
   const data = await githubGraphQLData<{
@@ -625,7 +631,8 @@ async function fetchUserStats(
       // All time sums per-year totals, so it keeps counting opened PRs.
       prOutcomes: Boolean(periodStart),
     },
-    token
+    token,
+    signal
   );
   if (!data?.user) return null;
 
@@ -682,7 +689,8 @@ async function fetchUserStats(
       ? await githubGraphQLData<{ user: Record<string, Totals> | null }>(
           `query LeaderboardAllTime($login: String!) { user(login: $login) { ${fields} } }`,
           { login: username },
-          token
+          token,
+          signal
         )
       : null;
     // Without the lifetime totals this would pass off the last year's as
@@ -715,7 +723,8 @@ async function fetchUserStats(
 /** Without any token only cheap count queries are made; streaks need contribution data. */
 async function fetchSearchCounts(
   username: string,
-  since?: string
+  since?: string,
+  signal?: AbortSignal
 ): Promise<{ stats: UserStats; retry: boolean }> {
   // Set when a count is missing for now rather than for good.
   let retry = false;
@@ -728,9 +737,11 @@ async function fetchSearchCounts(
         (status) => {
           // 422 is a login GitHub can't find: asking again won't help.
           if (status !== 422) retry = true;
-        }
+        },
+        signal
       )
     )?.total_count ?? 0;
+  signal?.throwIfAborted();
   const [commits, prs] = await Promise.all([
     count("commits", `author:${username}${dateFilter("author-date")}`),
     count("issues", `author:${username} type:pr${dateFilter("created")}`),
@@ -848,7 +859,8 @@ async function playerStats(
   period: LeaderboardPeriod,
   periodStart: string | undefined,
   /** Already read by the caller; undefined to read it here. */
-  preloaded?: unknown
+  preloaded?: unknown,
+  signal?: AbortSignal
 ): Promise<UserStats> {
   const key = lastGoodKey(login, period);
   let saved: SavedStats | null = null;
@@ -864,17 +876,21 @@ async function playerStats(
 
   const ownToken = Boolean(token && token !== sharedToken);
   const fresh = await githubSlots(async () => {
-    let stats = token ? await fetchUserStats(login, token, periodStart) : null;
+    signal?.throwIfAborted();
+    let stats = token
+      ? await fetchUserStats(login, token, periodStart, signal)
+      : null;
     // The shared token can't see private-repo work, so for a player with
     // their own token its view is a partial one: saving it as good cut one
     // player's lifetime commits from 2,560 to 1,775 when their token failed
     // once. Their last good stats are the better answer.
     if (!stats && ownToken && saved) return null;
     if (!stats && sharedToken && sharedToken !== token)
-      stats = await fetchUserStats(login, sharedToken, periodStart);
+      stats = await fetchUserStats(login, sharedToken, periodStart, signal);
     return stats;
   }).catch(() => null);
 
+  signal?.throwIfAborted();
   if (fresh) {
     try {
       await cacheSet<SavedStats>(
@@ -897,8 +913,9 @@ async function playerStats(
     // Redis down: ask GitHub.
   }
   const { stats, retry } = await githubSlots(() =>
-    fetchSearchCounts(login, periodStart)
+    fetchSearchCounts(login, periodStart, signal)
   );
+  signal?.throwIfAborted();
   // A rate limit or outage must not leave zeros behind for hours.
   if (retry) return stats;
   try {
@@ -919,12 +936,20 @@ export async function buildLeaderboard(
 ): Promise<LeaderboardPayload> {
   const period = filters.period ?? DEFAULT_PERIOD;
   const periodStart = getPeriodSince(period);
+  const users = await loadLeaderboardPlayers();
+  const now = new Date();
+  const rows = await collectLeaderboardRows(users, period, periodStart);
+  return rankLeaderboard(rows, period, now);
+}
+
+async function loadLeaderboardPlayers(): Promise<PublicUser[]> {
   const { data: users, error } = await supabaseAdmin
     .from("users")
     .select("id, github_login, is_sponsor")
     .eq("is_public", true)
     .eq("leaderboard_opt_in", true)
     .order("created_at", { ascending: true })
+    .order("id", { ascending: true })
     .limit(MAX_LEADERBOARD_PLAYERS);
 
   if (error) {
@@ -932,8 +957,16 @@ export async function buildLeaderboard(
     throw new Error("Failed to load leaderboard users");
   }
 
-  const now = new Date();
-  const safeUsers = (users ?? []) as PublicUser[];
+  return (users ?? []) as PublicUser[];
+}
+
+async function collectLeaderboardRows(
+  safeUsers: PublicUser[],
+  period: LeaderboardPeriod,
+  periodStart: string | undefined,
+  signal?: AbortSignal,
+  onRow?: (row: LeaderboardEntry) => void
+): Promise<LeaderboardEntry[]> {
   const userTokens = await loadUserTokens(safeUsers.map((user) => user.id));
   // The GitHub App installation token when configured (its own rate-limit
   // bucket), else the GITHUB_TOKEN PAT.
@@ -953,10 +986,11 @@ export async function buildLeaderboard(
     // Redis down: each player reads (and falls back) on its own.
   }
 
-  const rows = await mapWithConcurrency(
+  return mapWithConcurrency(
     safeUsers,
     CACHE_READ_CONCURRENCY,
     async (user): Promise<LeaderboardEntry> => {
+      signal?.throwIfAborted();
       // Each user's own token spreads the load across their rate limits.
       const token = userTokens.get(user.id) ?? serverToken;
       const stats = await playerStats(
@@ -965,7 +999,8 @@ export async function buildLeaderboard(
         serverToken,
         period,
         periodStart,
-        savedStats.get(user.id)
+        savedStats.get(user.id),
+        signal
       );
       const {
         streak,
@@ -979,7 +1014,8 @@ export async function buildLeaderboard(
       } = stats;
       const score = legacyLeaderboardScore(stats);
 
-      return {
+      signal?.throwIfAborted();
+      const row = {
         id: user.id,
         rank: 0,
         username: user.github_login,
@@ -996,9 +1032,17 @@ export async function buildLeaderboard(
         mergedPrs,
         selfMergedPrs,
       };
+      onRow?.(row);
+      return row;
     }
   );
+}
 
+function rankLeaderboard(
+  rows: LeaderboardEntry[],
+  period: LeaderboardPeriod,
+  now: Date
+): LeaderboardPayload {
   // Score v2 is relative to the cohort, so it's computed once every row is in.
   const cohort: ActivityStats[] = rows.map((row) => ({
     activeDays: row.activeDays ?? 0,
@@ -1039,6 +1083,115 @@ export async function buildLeaderboard(
       prs: rankBy("prs"),
     },
   };
+}
+
+const REFRESH_BATCH_SIZE = 40;
+const REFRESH_BATCH_BUDGET_MS = 19_000;
+const REFRESH_CHECKPOINT_SECONDS = 24 * 60 * 60;
+
+type LeaderboardCheckpoint = {
+  periodStart: string | null;
+  rows: LeaderboardEntry[];
+};
+
+/** Called under the cron lease. A checkpoint is never served to readers. */
+export async function refreshLeaderboardBatch(
+  period: LeaderboardPeriod
+): Promise<boolean> {
+  const redis = getRedisClient();
+  if (!redis) throw new Error("Leaderboard checkpoint storage unavailable");
+
+  const key = `leaderboard-refresh-checkpoint:v1:${period}`;
+  const periodStart = getPeriodSince(period);
+  const [users, checkpoint] = await Promise.all([
+    loadLeaderboardPlayers(),
+    redis.get<LeaderboardCheckpoint>(key),
+  ]);
+  const rows = new Map(
+    checkpoint?.periodStart === (periodStart ?? null)
+      ? checkpoint.rows.map((row) => [row.id, row])
+      : []
+  );
+  const pending = users.filter(
+    (user) => rows.get(user.id)?.username !== user.github_login
+  );
+
+  if (pending.length) {
+    const controller = new AbortController();
+    const before = pending.length;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let done = 0;
+    try {
+      await Promise.race([
+        collectLeaderboardRows(
+          pending.slice(0, REFRESH_BATCH_SIZE),
+          period,
+          periodStart,
+          controller.signal,
+          (row) => {
+            rows.set(row.id, row);
+            done++;
+          }
+        ),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(() => {
+            resolve();
+            controller.abort();
+          }, REFRESH_BATCH_BUDGET_MS);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+      controller.abort();
+    }
+    if (done === 0) throw new Error("Leaderboard batch made no progress");
+    if (done < before) {
+      await redis.set(
+        key,
+        {
+          periodStart: periodStart ?? null,
+          rows: users.flatMap((user) => {
+            const row = rows.get(user.id);
+            return row?.username === user.github_login ? [row] : [];
+          }),
+        },
+        { ex: REFRESH_CHECKPOINT_SECONDS }
+      );
+      return false;
+    }
+  }
+
+  // Re-read the public roster, so users who leave during a build are not
+  // reinserted and new/renamed users are not published with stale identities.
+  const latestUsers = await loadLeaderboardPlayers();
+  const currentRows = latestUsers.flatMap((user) => {
+    const row = rows.get(user.id);
+    return row?.username === user.github_login
+      ? [{ ...row, isSponsor: user.is_sponsor ?? false }]
+      : [];
+  });
+  if (currentRows.length !== latestUsers.length) {
+    await redis.set(
+      key,
+      { periodStart: periodStart ?? null, rows: currentRows },
+      { ex: REFRESH_CHECKPOINT_SECONDS }
+    );
+    return false;
+  }
+  const payload = rankLeaderboard(currentRows, period, new Date());
+  // Publish and retire the checkpoint together. A crash cannot leave an
+  // old, nearly finished checkpoint to be mistaken for the next rebuild.
+  await redis
+    .multi()
+    .set(getLeaderboardCacheKey(period), payload, {
+      ex: LEADERBOARD_KEEP_SECONDS,
+    })
+    .del(key)
+    .exec();
+  await invalidateLeaderboardCache(period);
+  setMemoryCachedLeaderboard(payload, period);
+  revalidateTag("leaderboard", { expire: 0 });
+  return true;
 }
 
 async function buildAndCacheLeaderboardPeriod(

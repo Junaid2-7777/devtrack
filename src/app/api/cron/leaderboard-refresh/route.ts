@@ -1,5 +1,5 @@
 /**
- * Rebuilds saved leaderboards that are no longer fresh, one per call.
+ * Rebuilds saved leaderboards that are no longer fresh, one bounded player batch per call.
  *
  * Visitors are served the board saved in Redis even when it's old (see
  * getCachedLeaderboard), because a full build calls GitHub for every player
@@ -14,7 +14,7 @@ import { keepAliveResponse } from "@/lib/cron-keepalive";
 import {
   LEADERBOARD_PERIODS,
   isFresh,
-  refreshLeaderboardCache,
+  refreshLeaderboardBatch,
   savedLeaderboard,
   type LeaderboardPeriod,
 } from "@/lib/leaderboard";
@@ -48,12 +48,16 @@ export async function GET(req: Request) {
 
   return keepAliveResponse(async () => {
     try {
-      const [period, ...rest] = await stalePeriods();
-      if (period) await refreshLeaderboardCache({ period });
-      await lease.finish(null);
+      const stale = await stalePeriods();
+      const period = stale.find((entry) => entry === lease.cursor) ?? stale[0];
+      const complete = period ? await refreshLeaderboardBatch(period) : true;
+      await lease.finish(complete ? null : period);
       return {
         status: 200,
-        body: { refreshed: period ?? null, hasMore: rest.length > 0 },
+        body: {
+          refreshed: complete ? (period ?? null) : null,
+          hasMore: !complete || stale.length > 1,
+        },
       };
     } catch (error) {
       console.error("[cron/leaderboard-refresh] failed:", error);
